@@ -1,4 +1,4 @@
-"""Source-bound API 520 relief sizing, API 521/IEC valve noise and liquid eductors.
+"""Source-bound relief sizing, valve noise, liquid eductors and pump curve screening.
 
 SI inputs; no inferred relief load, fire exposure or correction factors. The
 optional MIT ``fluids`` dependency is loaded only when a calculation is ready.
@@ -201,3 +201,52 @@ def eductor_size(request: EductorInput | dict) -> dict:
     if any((not isfinite(v) for v in result.values())) or not result['P1'] > result['P5'] > result['P2'] > 0 or (not 0 < result['d_nozzle'] < result['d_mixing'] <= result['d_diffuser']) or (not 0 < result['efficiency'] <= 1) or (min(result['Qp'], result['Qs']) <= 0):
         raise ValueError('EDUCTOR_NONPHYSICAL_SOLUTION')
     return _result(r, 'fluids.jet_pump.liquid_jet_pump; ESDU energy and momentum model', material=r.material, solution_si=result)
+PUMP_AFFINITY_SOURCES = ('https://openalex.org/W1992226693', 'https://openalex.org/W2046336543', 'https://github.com/OpenWaterAnalytics/EPANET/blob/4d8d82ddc260fce216af9321fc3d9a4646ac6827/src/hydcoeffs.c#L715-L728')
+
+class PumpCurvePoint(Input):
+    model_config = ConfigDict(strict=True, revalidate_instances='always')
+    flow_m3_h: Nonnegative
+    head_m: Nonnegative
+
+class PumpSpeedCurveInput(Input):
+    """One centrifugal pump and fixed impeller with a documented speed range."""
+    model_config = ConfigDict(strict=True, str_strip_whitespace=True, revalidate_instances='always')
+    material: Text | None = None
+    curve_reference: Text | None = None
+    speed_range_reference: Text | None = None
+    liquid_basis: Text | None = None
+    impeller_diameter_m: Positive | None = None
+    reference_speed_rpm: Positive | None = None
+    target_speed_rpm: Positive | None = None
+    min_speed_rpm: Positive | None = None
+    max_speed_rpm: Positive | None = None
+    points: Annotated[list[PumpCurvePoint], Field(min_length=2)] | None = None
+
+def pump_speed_curve(request: PumpSpeedCurveInput | dict) -> dict:
+    """Screen flow and head at homologous points with fixed impeller and liquid.
+
+    Input points are from one reference curve in ascending flow order. The
+    caller supplies the speed envelope applicable to that curve and machine.
+    The result only scales supplied points. System duty, efficiency, power,
+    NPSHr and the operating region need separate evidence.
+    """
+    r = PumpSpeedCurveInput.model_validate(request)
+    holds = [f'PUMP_SPEED_CURVE_{key.upper()}_REQUIRED' for key in PumpSpeedCurveInput.model_fields if getattr(r, key) is None]
+    method = 'Centrifugal pump affinity screening at fixed impeller and liquid: Q ∝ N, H ∝ N²'
+    if holds:
+        return _result(r, method, holds, standing='screening', sources=PUMP_AFFINITY_SOURCES, points=None)
+    if r.min_speed_rpm > r.max_speed_rpm:
+        raise ValueError('PUMP_SPEED_CURVE_INVALID_SPEED_RANGE')
+    if any((a.flow_m3_h >= b.flow_m3_h for a, b in zip(r.points, r.points[1:]))):
+        raise ValueError('PUMP_SPEED_CURVE_FLOW_MUST_INCREASE')
+    if not all((r.min_speed_rpm <= speed <= r.max_speed_rpm for speed in (r.reference_speed_rpm, r.target_speed_rpm))):
+        return _result(r, method, ['PUMP_SPEED_CURVE_OUTSIDE_SOURCED_SPEED_RANGE'], standing='screening', sources=PUMP_AFFINITY_SOURCES, points=None)
+    ratio = r.target_speed_rpm / r.reference_speed_rpm
+    head_ratio = ratio * ratio
+    points = []
+    for point in r.points:
+        flow, head = (point.flow_m3_h * ratio, point.head_m * head_ratio)
+        if not (isfinite(flow) and isfinite(head)) or (point.flow_m3_h > 0 and flow == 0) or (point.head_m > 0 and head == 0) or (points and flow <= points[-1]['flow_m3_h']):
+            raise ValueError('PUMP_SPEED_CURVE_UNREPRESENTABLE_RESULT')
+        points.append({'flow_m3_h': flow, 'head_m': head})
+    return _result(r, method, standing='screening', sources=PUMP_AFFINITY_SOURCES, material=r.material, speed_ratio=ratio, points=points)

@@ -1,1 +1,2 @@
 file,license,source,disposition,sha256
+src/puran_mcp_support/engineering/house_standards/data/stainless_min_chromium.csv,MIT,"Puran Water compilation: ASTM A240 minimum chromium per stainless grade, each row naming ASTM A240 and the public producer page it was read from (title, URL, retrieval date)",Factual composition limits only; no quoted text; no private data,b752bf8eef41086e3df7910c921964491462e593d8f4decce4a6725038f004cc

@@ -1,4 +1,6 @@
 from __future__ import annotations
+from ..calculation_context import unrecorded_step
+from ..calculation_units import SECONDS_PER_HOUR, WATTS_PER_KILOWATT
 import math
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -54,7 +56,7 @@ def saturated_water_mole_frac(T_C: float, P_bara: float) -> float:
     """Water mole fraction at saturation for (T, P), capped below unity."""
     return min(0.99, water_sat_pressure_Pa(T_C) / (P_bara * 100000.0))
 
-def _dewpoint_at(partial_pressure_Pa: float) -> float:
+def _dewpoint_at(partial_pressure_Pa: float, *, record_step=unrecorded_step) -> float:
     """Invert the saturation curve: temperature [C] at which water condenses."""
     if partial_pressure_Pa <= water_sat_pressure_Pa(-60.0):
         return float('nan')
@@ -67,7 +69,7 @@ def _dewpoint_at(partial_pressure_Pa: float) -> float:
             hi = mid
         if hi - lo < 1e-09:
             break
-    return 0.5 * (lo + hi)
+    return record_step('ec_dew_point', lambda: 0.5 * (lo + hi), unit='degC', symbol='T_d', branch='saturation_curve', title='Water dew point on the cold pass', intent='Take the converged saturation temperature at this water vapour partial pressure.', appendix=True, declarations={'lo': dict(symbol='T_dl', unit='degC', provenance='CODE', source='Lower saturation bracket'), 'hi': dict(symbol='T_du', unit='degC', provenance='CODE', source='Upper saturation bracket')})
 
 def water_mole_frac_from_adp(adp_C: float) -> float:
     """Water mole fraction implied by an atmospheric dew point."""
@@ -185,7 +187,7 @@ class CoolerResult:
         out['total_TR'] = self.total_TR
         return out
 
-def cool_wet_gas(gas_nm3h_wet: float, *, T_in_C: float, T_out_C: float, P_bara: float, water_mole_frac_in: Optional[float]=None, adp_C: Optional[float]=None, pdp_C: Optional[float]=None, pdp_pressure_bara: Optional[float]=None, dry_composition: Optional[Mapping[str, float]]=None, label: str='cooler', allow_default_water: bool=True) -> CoolerResult:
+def cool_wet_gas(gas_nm3h_wet: float, *, T_in_C: float, T_out_C: float, P_bara: float, water_mole_frac_in: Optional[float]=None, adp_C: Optional[float]=None, pdp_C: Optional[float]=None, pdp_pressure_bara: Optional[float]=None, dry_composition: Optional[Mapping[str, float]]=None, label: str='cooler', allow_default_water: bool=True, record_step=unrecorded_step) -> CoolerResult:
     """Sensible + latent duty across one cooler, conserving dry-gas moles.
 
     ``gas_nm3h_wet`` is the total (wet) normal flow at the cooler inlet. The inlet water
@@ -201,16 +203,17 @@ def cool_wet_gas(gas_nm3h_wet: float, *, T_in_C: float, T_out_C: float, P_bara: 
     y_basis = water_mole_frac_in if water_mole_frac_in is not None else resolve_inlet_water(adp_C=adp_C, pdp_C=pdp_C, pdp_pressure_bara=pdp_pressure_bara, allow_default=allow_default_water)
     warnings: List[str] = []
     y_sat_in = saturated_water_mole_frac(T_in_C, P_bara)
-    y_in = min(y_basis, y_sat_in)
+    y_in = record_step('wc_inlet_water', lambda: min(y_basis, y_sat_in), unit='1', symbol='y_i', title='Water carried at the inlet', intent='Limit inlet vapour to saturation at the inlet pressure.', appendix=True)
     if y_basis > y_sat_in:
         warnings.append(f'Inlet water basis ({y_basis:.4f}) exceeds saturation at {T_in_C:.1f} C / {P_bara:.2f} barA ({y_sat_in:.4f}); the stream is two-phase at the inlet and a dry-gas rating does not describe this service.')
-    y_out = min(y_in, saturated_water_mole_frac(T_out_C, P_bara))
-    condensing = y_out < y_in - 1e-12
-    n_wet = gas_nm3h_wet * MOL_PER_NM3 / 3600.0
-    n_dry = n_wet * (1.0 - y_in)
-    w_in = n_dry * y_in / (1.0 - y_in)
-    w_out = n_dry * y_out / (1.0 - y_out)
-    cond_mol_s = max(0.0, w_in - w_out)
+    y_sat_out = saturated_water_mole_frac(T_out_C, P_bara)
+    y_out = record_step('outlet_water_mole_fraction', lambda: min(y_in, y_sat_out), unit='1', symbol='y_o', title='Water left in the outlet gas', intent='Limit the outlet vapour to saturation at its temperature.')
+    condensing = record_step('wc_condensing', lambda: y_out < y_in - 1e-12, unit='1', symbol='b_c', title='Condensation branch', intent='Compare the two water fractions at the native numerical tolerance.', appendix=True)
+    n_wet = record_step('wc_wet_molar_flow', lambda: gas_nm3h_wet * MOL_PER_NM3 / SECONDS_PER_HOUR, unit='mol/s', symbol='n_i', title='Wet inlet molar flow', intent='Convert wet normal volume to total molar flow.', appendix=True)
+    n_dry = record_step('wc_dry_molar_flow', lambda: n_wet * (1.0 - y_in), unit='mol/s', symbol='n_d', title='Conserved dry-gas flow', intent='Exclude water from the inlet molar flow.', appendix=True)
+    w_in = record_step('wc_inlet_vapour', lambda: n_dry * y_in / (1.0 - y_in), unit='mol/s', symbol='n_vi', title='Inlet water vapour', intent='Use the inlet humidity on the conserved dry-gas basis.', appendix=True)
+    w_out = record_step('wc_outlet_vapour', lambda: n_dry * y_out / (1.0 - y_out), unit='mol/s', symbol='n_vo', title='Outlet water vapour', intent='Use the outlet humidity on the same dry-gas basis.', appendix=True)
+    cond_mol_s = record_step('wc_condensate', lambda: max(0.0, w_in - w_out), unit='mol/s', symbol='n_l', title='Water condensed', intent='Close the water balance around the cooler.')
     dry_drop, dry_basis = dry_gas_enthalpy_drop_J_mol(composition, T_in_C, T_out_C)
     vap_drop = _molar_enthalpy_drop('water', T_in_C, T_out_C)
     vap_basis = 'chemicals_TRC'
@@ -218,19 +221,24 @@ def cool_wet_gas(gas_nm3h_wet: float, *, T_in_C: float, T_out_C: float, P_bara: 
         vap_drop = 33.6 * (T_in_C - T_out_C)
         vap_basis = 'fallback_constant_cp'
     pdp_in = pdp_from_water_mole_frac(y_in, P_bara)
-    T_dew = min(pdp_in, T_in_C)
-    sensible_W = n_dry * dry_drop + w_out * vap_drop
+    T_dew = record_step('wc_dew_temperature', lambda: min(pdp_in, T_in_C), unit='degC', symbol='T_d', title='Condensation onset temperature', intent='Use the pressure dew point up to the actual inlet temperature.', appendix=True)
+    gas_sensible_W = record_step('wc_gas_sensible', lambda: n_dry * dry_drop + w_out * vap_drop, unit='W', symbol='H_0' if condensing else 'H_s', title='Dry gas and outlet vapour sensible duty', intent='Apply the native molar enthalpy drops to dry gas and uncondensed vapour.')
     if condensing:
         vap_to_dew = _molar_enthalpy_drop('water', T_in_C, T_dew)
         if vap_to_dew is None:
             vap_to_dew = 33.6 * max(0.0, T_in_C - T_dew)
-        sensible_W += cond_mol_s * vap_to_dew
-        liquid_span = max(0.0, T_dew - T_out_C) * 0.5
-        sensible_W += cond_mol_s * CP_LIQUID_WATER_J_MOL_K * liquid_span
-    T_cond_mid = 0.5 * (T_dew + T_out_C) if condensing else T_out_C
+        vapour_sensible_W = record_step('wc_wet_sensible', lambda: gas_sensible_W + cond_mol_s * vap_to_dew, unit='W', symbol='H_v', branch='condensing', title='Condensing vapour sensible duty', intent='Add cooling of the condensing vapour to its dew point.', appendix=True)
+        liquid_span = record_step('wc_liquid_span', lambda: max(0.0, T_dew - T_out_C) * 0.5, unit='K', symbol='D_lw', title='Mean liquid cooling interval', intent='Use the remaining interval below the dew point.', appendix=True)
+        sensible_W = record_step('wc_liquid_sensible', lambda: vapour_sensible_W + cond_mol_s * CP_LIQUID_WATER_J_MOL_K * liquid_span, unit='W', symbol='H_s', branch='condensing', title='Sensible load including condensate', intent='Include liquid-water cooling after condensation.', appendix=True)
+    else:
+        sensible_W = gas_sensible_W
+    if condensing:
+        T_cond_mid = record_step('wc_cond_temperature', lambda: 0.5 * (T_dew + T_out_C), unit='degC', symbol='T_m', branch='condensing', title='Mean condensation temperature', intent='Evaluate latent heat halfway through the condensing interval.', appendix=True)
+    else:
+        T_cond_mid = record_step('wc_cond_temperature', lambda: T_out_C, unit='degC', symbol='T_m', branch='dry_outlet', title='Noncondensing outlet temperature', intent='Use the outlet temperature on the dry branch.', appendix=True)
     hvap, hvap_basis = water_latent_heat_J_mol(T_cond_mid)
-    latent_W = cond_mol_s * hvap
-    superheat_in = T_in_C - pdp_in
+    latent_W = record_step('wc_latent_duty', lambda: cond_mol_s * hvap, unit='W', symbol='H_l', title='Water latent duty', intent='Apply the water enthalpy of vaporisation at the native condensation temperature.')
+    superheat_in = record_step('wc_inlet_superheat', lambda: T_in_C - pdp_in, unit='K', symbol='D_si', title='Inlet superheat', intent='Compare the inlet temperature with its pressure dew point.', appendix=True)
     if superheat_in < SUPERHEAT_WARN_C:
         warnings.append(f'Inlet superheat is only {superheat_in:.1f} C above the {pdp_in:.1f} C pressure dew point; a modestly wetter feed or cooler discharge puts liquid at the inlet. Confirm the inlet phase condition with the vendor.')
     basis = dry_basis
@@ -242,7 +250,7 @@ def cool_wet_gas(gas_nm3h_wet: float, *, T_in_C: float, T_out_C: float, P_bara: 
             named = '; '.join((b for b in (dry_basis, vap_basis, hvap_basis) if 'fallback' in b))
             basis = f'screening ({named})'
             warnings.append(f'Property fallback in use — results are screening-grade: {named}.')
-    return CoolerResult(label=label, gas_nm3h_wet=gas_nm3h_wet, pressure_bara=P_bara, T_in_C=T_in_C, T_out_C=T_out_C, sensible_kW=sensible_W / 1000.0, latent_kW=latent_W / 1000.0, total_kW=(sensible_W + latent_W) / 1000.0, water_condensed_kg_h=cond_mol_s * MW_WATER * 3600.0, water_mole_frac_in=y_in, water_mole_frac_out=y_out, adp_in_C=adp_from_water_mole_frac(y_in), adp_out_C=adp_from_water_mole_frac(y_out), pdp_in_C=pdp_in, pdp_out_C=pdp_from_water_mole_frac(y_out, P_bara), superheat_in_C=superheat_in, condensing=condensing, property_basis=basis, warnings=warnings)
+    return CoolerResult(label=label, gas_nm3h_wet=gas_nm3h_wet, pressure_bara=P_bara, T_in_C=T_in_C, T_out_C=T_out_C, sensible_kW=record_step('gas_sensible_kw', lambda: sensible_W / WATTS_PER_KILOWATT, unit='kW', symbol='H_sg', title='Sensible cooling load', intent='Report gas, vapour and any liquid sensible duty.'), latent_kW=record_step('gas_latent_kw', lambda: latent_W / WATTS_PER_KILOWATT, unit='kW', symbol='H_lg', title='Latent cooling load', intent='Report the latent heat removed from the condensed water.'), total_kW=record_step('gas_cooling_kw', lambda: (sensible_W + latent_W) / WATTS_PER_KILOWATT, unit='kW', symbol='H', title='Gas cooling duty', intent='Combine the sensible and latent contributions before applying the design margin.'), water_condensed_kg_h=record_step('condensate_kg_h', lambda: cond_mol_s * MW_WATER * SECONDS_PER_HOUR, unit='kg/h', symbol='m_l', title='Condensate flow', intent='Convert the separated molar flow to an hourly water mass rate.'), water_mole_frac_in=y_in, water_mole_frac_out=y_out, adp_in_C=adp_from_water_mole_frac(y_in), adp_out_C=adp_from_water_mole_frac(y_out), pdp_in_C=pdp_in, pdp_out_C=pdp_from_water_mole_frac(y_out, P_bara), superheat_in_C=superheat_in, condensing=condensing, property_basis=basis, warnings=warnings)
 
 @dataclass
 class TrainStage:

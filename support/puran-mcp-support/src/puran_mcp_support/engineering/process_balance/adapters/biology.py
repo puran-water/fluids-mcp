@@ -1,6 +1,6 @@
 from __future__ import annotations
 from typing import Literal
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 MODEL_KEY = 'watertap.asm2d_mbr/v1'
 COMPONENT_NAMESPACE = 'watertap.modified_asm2d/v1'
 

@@ -22,7 +22,7 @@ from fluids_mcp.omnitools.properties import properties
 from fluids_mcp.omnitools.machine_requirements import machine_requirements
 from fluids_mcp.omnitools.orifice_restrictor import orifice_restrictor
 from fluids_mcp.omnitools.help_resources import help_resources
-from fluids_mcp.omnitools.mechanical import relief_valve_size, valve_noise, eductor_size
+from fluids_mcp.omnitools.mechanical import eductor_size, pump_speed_curve, pump_suction_check, relief_valve_size, valve_noise
 mcp.tool()(pipe_flow)
 mcp.tool()(control_valve)
 mcp.tool()(pipe_sizing)
@@ -34,6 +34,11 @@ mcp.tool()(help_resources)
 mcp.tool()(relief_valve_size)
 mcp.tool()(valve_noise)
 mcp.tool()(eductor_size)
+mcp.tool()(pump_suction_check)
+if pump_speed_curve is not None:
+    mcp.tool()(pump_speed_curve)
+else:
+    logger.warning('PUMP_SPEED_CURVE_UNAVAILABLE: install a support build with pump_speed_curve')
 from fluids_mcp.utils.import_helpers import FLUIDPROP_AVAILABLE, COOLPROP_AVAILABLE
 
 def main():

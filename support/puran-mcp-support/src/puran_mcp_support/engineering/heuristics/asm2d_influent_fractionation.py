@@ -251,6 +251,8 @@ ASM2D_INERT_COD_COMPONENTS: tuple[str, ...] = ('S_I', 'X_I')
 BOD5_DECAY_K_PER_D_DEFAULT = 0.23
 BOD_YIELD_LOSS_DEFAULT = 0.15
 MIN_PLAUSIBLE_INERT_COD_FRACTION = 0.05
+COD_BOD5_PAIR_CHECK_CODE = 'COD_BOD5_PAIR_BELOW_INERT_FLOOR'
+COD_BOD5_PAIR_CHECK_RULE = 'heuristics.asm2d_influent_fractionation.COD_BOD5_PAIR_CHECK_RULE: a stated COD/BOD5 pair implying inert COD below MIN_PLAUSIBLE_INERT_COD_FRACTION is a named CHECK (' + COD_BOD5_PAIR_CHECK_CODE + ') carried on the split basis with both readings (COD-anchored character profile, the fallback the species use; BOD-anchored at the inert floor) and the BOD5 the COD supports / the COD the BOD5 implies at the floor; never a silent fallback; a paired COD/BOD5 sample settles it (BASIS REQUIRED)'
 _ASM2D_PROFILES: dict[InfluentCharacter, dict[str, float]] = {InfluentCharacter.MUNICIPAL: {'S_F': 0.18, 'S_A': 0.08, 'S_I': 0.1, 'X_S': 0.43, 'X_I': 0.17, 'X_H': 0.04}, InfluentCharacter.INDUSTRIAL_CETP: {'S_F': 0.22, 'S_A': 0.09, 'S_I': 0.12, 'X_S': 0.35, 'X_I': 0.2, 'X_H': 0.02}, InfluentCharacter.DAIRY: {'S_F': 0.28, 'S_A': 0.16, 'S_I': 0.06, 'X_S': 0.38, 'X_I': 0.08, 'X_H': 0.04}, InfluentCharacter.TEXTILE: {'S_F': 0.12, 'S_A': 0.04, 'S_I': 0.36, 'X_S': 0.18, 'X_I': 0.28, 'X_H': 0.02}, InfluentCharacter.PHARMA: {'S_F': 0.15, 'S_A': 0.07, 'S_I': 0.34, 'X_S': 0.22, 'X_I': 0.2, 'X_H': 0.02}, InfluentCharacter.REFINERY_CHEM: {'S_F': 0.07, 'S_A': 0.05, 'S_I': 0.56, 'X_S': 0.12, 'X_I': 0.18, 'X_H': 0.02}, InfluentCharacter.MIXED_INDUSTRIAL: {'S_F': 0.17, 'S_A': 0.08, 'S_I': 0.3, 'X_S': 0.23, 'X_I': 0.2, 'X_H': 0.02}}
 ADM1_COMPONENTS: tuple[str, ...] = ('S_su', 'S_aa', 'S_fa', 'S_va', 'S_bu', 'S_pro', 'S_ac', 'S_h2', 'S_ch4', 'S_IC', 'S_IN', 'S_IP', 'S_I', 'X_ch', 'X_pr', 'X_li', 'X_su', 'X_aa', 'X_fa', 'X_c4', 'X_pro', 'X_ac', 'X_h2', 'X_I')
 ADM1_COD_COMPONENTS: tuple[str, ...] = ('S_su', 'S_aa', 'S_fa', 'S_va', 'S_bu', 'S_pro', 'S_ac', 'S_I', 'X_ch', 'X_pr', 'X_li', 'X_I', 'X_su', 'X_aa', 'X_fa', 'X_c4', 'X_pro', 'X_ac', 'X_h2')
@@ -429,6 +431,62 @@ def biodegradable_cod_from_bod5(bod5: float, *, decay_k_per_d: float=BOD5_DECAY_
     bod_ultimate = ultimate_bod_from_bod5(bod5, decay_k_per_d=decay_k_per_d)
     return bod_ultimate / (1.0 - bod_yield_loss)
 
+def _autotroph_seed(cod_kg_m3: float) -> tuple[float, float]:
+    """``(x_aut, allocatable_cod)`` in kg/m3: the seeded autotroph COD and the COD pool the profile divides (the one
+    arithmetic `fractionate_to_asm2d_with_provenance` and `cod_bod5_pair_check` share)."""
+    x_aut = min(0.001, max(cod_kg_m3 * 0.005, 1e-06))
+    return (x_aut, max(cod_kg_m3 - ASM2D_F_CV_AUT * x_aut, cod_kg_m3 * 0.95))
+PAIR_PROVENANCE_WORDS = {'M': 'measured', 'K': 'contractual', 'A': 'assumed', 'C': 'to-be-confirmed', 'I': 'inferred', 'R': 'ruled'}
+
+def _cod_at_inert_floor(cod_bio_kg_m3: float, min_inert_fraction: float) -> float:
+    """The COD (kg/m3) at which a biodegradable COD sits exactly on the inert floor, inverting the check's own
+    arithmetic (the autotroph seed and allocatable pool at the candidate COD, `_autotroph_seed`) by bisection: the
+    implied inert fraction rises monotonically with the COD."""
+
+    def inert(cod: float) -> float:
+        x_aut, allocatable = _autotroph_seed(cod)
+        return 1.0 - max(cod_bio_kg_m3 - ASM2D_F_CV_AUT * x_aut, 0.0) / allocatable
+    lo, hi = (max(cod_bio_kg_m3, 1e-09), max(cod_bio_kg_m3, 1e-09) / (1.0 - min_inert_fraction) * 2.0 + 0.01)
+    for _ in range(200):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (mid, hi) if inert(mid) < min_inert_fraction else (lo, mid)
+    return 0.5 * (lo + hi)
+
+def _bod5_from_biodegradable_cod(cod_bio_mg_l: float, *, decay_k_per_d: float, bod_yield_loss: float) -> float:
+    """The inverse of `biodegradable_cod_from_bod5`: the BOD5 a biodegradable COD exerts."""
+    return cod_bio_mg_l * (1.0 - bod_yield_loss) * (1.0 - math.exp(-5.0 * decay_k_per_d))
+
+def cod_bod5_pair_check(cod_mg_l: float, bod5_mg_l: float, *, influent_character: 'InfluentCharacter | str'=InfluentCharacter.MUNICIPAL, decay_k_per_d: float | None=None, bod_yield_loss: float=BOD_YIELD_LOSS_DEFAULT, min_inert_fraction: float=MIN_PLAUSIBLE_INERT_COD_FRACTION, cod_status: str | None=None, bod5_status: str | None=None) -> dict[str, Any]:
+    """`COD_BOD5_PAIR_CHECK_RULE` on a stated pair: ``{verdict: PASS|CHECK, code, rule, implied_inert_cod_fraction,
+    readings, ...}``. ``cod_status`` / ``bod5_status`` are the basis rows' status letters (M measured, K contractual,
+    ...): the reason calls a figure measured only where its row says so (`PAIR_PROVENANCE_WORDS`). A non-finite,
+    negative or zero COD or BOD5, or an unknown character, is refused by name."""
+    for name, value in (('cod_mg_l', cod_mg_l), ('bod5_mg_l', bod5_mg_l)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or (not math.isfinite(value)) or (value <= 0):
+            raise ValueError(f'cod_bod5_pair_check: {name} must be a positive finite number, got {value!r}')
+    if not 0.0 <= min_inert_fraction < 1.0:
+        raise ValueError(f'min_inert_fraction must be in [0, 1), got {min_inert_fraction!r}')
+    character = InfluentCharacter(influent_character)
+    decay_k = float(decay_k_per_d or BOD5_DECAY_K_PER_D_DEFAULT)
+    cod_kg_m3 = float(cod_mg_l) / 1000.0
+    x_aut, allocatable = _autotroph_seed(cod_kg_m3)
+    cod_bio = biodegradable_cod_from_bod5(float(bod5_mg_l), decay_k_per_d=decay_k, bod_yield_loss=bod_yield_loss)
+    bio_target = max(cod_bio / 1000.0 - ASM2D_F_CV_AUT * x_aut, 0.0)
+    implied_inert = 1.0 - bio_target / allocatable
+    profile = _normalize_profile(_ASM2D_PROFILES[character])
+    profile_bio = sum((profile.get(n, 0.0) for n in ASM2D_BIODEGRADABLE_COD_COMPONENTS))
+    fallback_bio_mg_l = (allocatable * profile_bio + ASM2D_F_CV_AUT * x_aut) * 1000.0
+    floor_bio_mg_l = (allocatable * (1.0 - min_inert_fraction) + ASM2D_F_CV_AUT * x_aut) * 1000.0
+    cod_at_floor = _cod_at_inert_floor(cod_bio / 1000.0, min_inert_fraction) * 1000.0
+    bod = dict(decay_k_per_d=decay_k, bod_yield_loss=bod_yield_loss)
+    record = {'code': COD_BOD5_PAIR_CHECK_CODE, 'rule': COD_BOD5_PAIR_CHECK_RULE, 'cod_mg_l': float(cod_mg_l), 'bod5_mg_l': float(bod5_mg_l), 'cod_bod5_ratio': round(float(cod_mg_l) / float(bod5_mg_l), 4), 'influent_character': character.value, 'implied_inert_cod_fraction': round(implied_inert, 6), 'min_inert_cod_fraction': min_inert_fraction, 'biodegradable_cod_from_bod5_mg_l': round(cod_bio, 1), 'verdict': 'PASS' if implied_inert >= min_inert_fraction else 'CHECK', 'provenance': {'cod': PAIR_PROVENANCE_WORDS.get(str(cod_status or '').upper(), 'stated'), 'bod5': PAIR_PROVENANCE_WORDS.get(str(bod5_status or '').upper(), 'stated')}}
+    if record['verdict'] == 'PASS':
+        return record
+    record['readings'] = {'cod_anchored_profile': {'what': f'the COD governs; the {character.value} character profile sets the split (the fallback the species carry)', 'inert_cod_fraction': round(1.0 - profile_bio, 4), 'biodegradable_cod_mg_l': round(fallback_bio_mg_l, 1), 'implied_bod5_mg_l': round(_bod5_from_biodegradable_cod(fallback_bio_mg_l, **bod), 1)}, 'bod_anchored_at_floor': {'what': f'the BOD5 governs as far as the COD allows: inert COD at the {min_inert_fraction:.0%} floor', 'inert_cod_fraction': min_inert_fraction, 'biodegradable_cod_mg_l': round(floor_bio_mg_l, 1), 'implied_bod5_mg_l': round(_bod5_from_biodegradable_cod(floor_bio_mg_l, **bod), 1)}, 'cod_implied_by_bod5_at_floor_mg_l': round(cod_at_floor, 1)}
+    record['basis_required'] = "a paired COD/BOD5 sample of the raw sewage (or the client's ruling on which governs)"
+    record['reason'] = f'CHECK {COD_BOD5_PAIR_CHECK_CODE}: {record['provenance']['bod5']} BOD5 {float(bod5_mg_l):.4g} mg/L with {record['provenance']['cod']} COD {float(cod_mg_l):.4g} mg/L (COD/BOD5 {record['cod_bod5_ratio']:.2f}) implies {implied_inert:.1%} inert COD, below the {min_inert_fraction:.0%} floor: the pair is internally inconsistent (likely unpaired design maxima). The split falls back to the {character.value} character profile ({record['readings']['cod_anchored_profile']['inert_cod_fraction']:.1%} inert, biodegradable COD {fallback_bio_mg_l:.0f} mg/L, BOD5-equivalent {record['readings']['cod_anchored_profile']['implied_bod5_mg_l']:.0f}); BOD-anchored at the floor it would be {floor_bio_mg_l:.0f} mg/L (BOD5-equivalent {record['readings']['bod_anchored_at_floor']['implied_bod5_mg_l']:.0f}; the BOD5 implies COD {cod_at_floor:.0f} at the floor). BASIS REQUIRED: {record['basis_required']}'
+    return record
+
 def _rebalance_profile_to_measured_bod5(profile: dict[str, float], basis: TenderInfluentBasis, *, allocatable_cod: float, x_aut: float, min_inert_fraction: float=MIN_PLAUSIBLE_INERT_COD_FRACTION, bod_yield_loss: float=BOD_YIELD_LOSS_DEFAULT) -> tuple[dict[str, float], dict[str, Any]]:
     """Constrain the biodegradable/inert COD split with the measured BOD5.
 
@@ -457,8 +515,10 @@ def _rebalance_profile_to_measured_bod5(profile: dict[str, float], basis: Tender
     implied_inert_fraction = 1.0 - bio_fraction
     info['implied_inert_cod_fraction'] = round(implied_inert_fraction, 6)
     if implied_inert_fraction < min_inert_fraction:
-        message = f'measured BOD5 {basis.BOD5:.4g} mg/L with COD {basis.COD:.4g} mg/L (COD/BOD5 = {float(basis.COD) / float(basis.BOD5):.2f}) implies {implied_inert_fraction:.1%} inert COD, below the {min_inert_fraction:.0%} physical floor: the pair is internally inconsistent (COD and BOD5 are likely unpaired design maxima, not a paired sample). Falling back to the {basis.influent_character.value} character profile ({info['profile_inert_cod_fraction']:.1%} inert COD). Resolve the influent basis with a paired COD/BOD5 sample before relying on the inert-COD-driven effluent COD floor.'
+        check = cod_bod5_pair_check(float(basis.COD), float(basis.BOD5), influent_character=basis.influent_character, decay_k_per_d=decay_k, bod_yield_loss=bod_yield_loss, min_inert_fraction=min_inert_fraction)
+        message = f'{check['reason']}. The pair is internally inconsistent (physical floor); resolve the influent basis with a paired COD/BOD5 sample before relying on the inert-COD-driven effluent COD floor.'
         info['reason'] = 'bod5_implies_inert_cod_below_physical_floor'
+        info['check'] = check
         info['warnings'].append(message)
         return (profile, info)
     bio_profile_sum = sum((profile.get(name, 0.0) for name in ASM2D_BIODEGRADABLE_COD_COMPONENTS))
@@ -529,8 +589,7 @@ def fractionate_to_asm2d_with_provenance(influent: TenderInfluentBasis, *, cod_f
         raise ValueError(f'min_inert_cod_fraction must be in [0, 1), got {min_inert_cod_fraction!r}')
     basis = coerce_tender_influent_basis(influent)
     cod = basis.cod_kg_m3
-    x_aut = min(0.001, max(cod * 0.005, 1e-06))
-    allocatable_cod = max(cod - ASM2D_F_CV_AUT * x_aut, cod * 0.95)
+    x_aut, allocatable_cod = _autotroph_seed(cod)
     if cod_fraction_overrides is not None:
         profile = _resolve_cod_fraction_overrides(cod_fraction_overrides)
         split_basis: dict[str, Any] = {'source': 'explicit_cod_fraction_overrides', 'honored': False, 'reason': 'cod_fraction_overrides replaces the COD split verbatim; measured BOD5 is not applied on top of an explicit override', 'warnings': []}

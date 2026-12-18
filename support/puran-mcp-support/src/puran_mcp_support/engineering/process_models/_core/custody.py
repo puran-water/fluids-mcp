@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Protocol, Sequence
 from .parameters import ParameterSet, ParameterTier
 HOUSE_PROJECT_REF = 'house-process-library'
+PROJECT_SCOPE_SEPARATOR = '@@'
 DESIGN_TIERS = frozenset({ParameterTier.HOUSE_DEFAULT, ParameterTier.HOUSE_RULED})
 _DESIGN_REFUSAL_REASON = {ParameterTier.SITE_CALIBRATED: "one asset's calibration belongs to that site's twin; fleet evidence reaches design only as a family prior the owner has ruled (house_ruled)", ParameterTier.FAMILY_PRIOR_CANDIDATE: 'a candidate standard is put to the owner (priors.ruling_proposal), never read by a design: required is ours', ParameterTier.CATALOG: 'vendor catalog data is an input to a house default, not one', ParameterTier.VENDOR_PROJECTION_FIT: "a fit to a vendor's projection software is an input to a house default, not one, until the house adopts it"}
 
@@ -29,9 +30,33 @@ def custody_scope(ps: ParameterSet) -> dict[str, str]:
         scope['site'] = ps.site
     return scope
 
+def project_scoped_subject(subject: str | None, project_ref: str) -> str:
+    """The subject of a set one project's ruling scopes to it: '<subject>@@<project_ref>'."""
+    subject = (subject or '').strip()
+    if not subject or PROJECT_SCOPE_SEPARATOR in subject:
+        raise ParameterCustodyError(f'a project-scoped set scopes a plain subject, not {subject!r}')
+    return f'{subject}{PROJECT_SCOPE_SEPARATOR}{project_ref}'
+
+def project_scope_of(ps: ParameterSet) -> str | None:
+    """The project a project-ruled house_ruled set is scoped to (its settings.project_ref, which its subject's
+    '@@<project>' must name), else None. Refuses a set whose subject and settings disagree."""
+    subject = (ps.subject or '').strip()
+    _, sep, named = subject.rpartition(PROJECT_SCOPE_SEPARATOR)
+    stated = ps.settings.get('project_ref')
+    if not sep and stated is None:
+        return None
+    if ps.tier is not ParameterTier.HOUSE_RULED:
+        raise ParameterCustodyError(f'only a project-ruled house_ruled set is project-scoped; {ps.model_key} [{subject}] is {ps.tier.value}')
+    if not sep or not named or stated != named or (not str(ps.settings.get('rated_assets') or '').strip()):
+        raise ParameterCustodyError(f"{ps.model_key} [{subject}]: a project-scoped set names its project in its subject ('<subject>@@<project>') and its settings (project_ref, rated_assets) alike; settings.project_ref is {stated!r}")
+    return named
+
 def project_ref_for(ps: ParameterSet) -> str:
-    """A site set lives under its site's project; every other tier under the house project."""
-    return ps.site if ps.tier is ParameterTier.SITE_CALIBRATED else HOUSE_PROJECT_REF
+    """A site set lives under its site's project, a project-ruled set under its project; every other tier under the
+    house project."""
+    if ps.tier is ParameterTier.SITE_CALIBRATED:
+        return ps.site
+    return project_scope_of(ps) or HOUSE_PROJECT_REF
 
 def persistence_boundary(content: Mapping[str, Any], *, project_ref: str, scope_refs: Mapping[str, Any] | None) -> tuple[dict[str, Any], dict[str, Any]]:
     """Validate a ``process_model_parameter_set`` row at the persistence boundary (both house writers call this).
@@ -107,11 +132,36 @@ def _single(rows: Sequence[StoredParameterSet], what: str) -> StoredParameterSet
 def design_parameter_set(store: ParameterStore, *, model_key: str, subject: str) -> StoredParameterSet:
     """The set a design reads: the current house_ruled set, else the current house_default set.
 
+    A subject '<subject>@@<project>/<asset>' asks for the set that project's ruling scoped to it, for the asset the
+    design rates (priors.SITE_CALIBRATION_PROJECT_PROMOTION_RULE): read from that project's house_ruled rows alone,
+    never the house library's, and refused for an asset the ruling does not rate; a plain subject reads the house
+    library alone, so it never reaches a project-scoped set.
+
     Raises :class:`NoParameterSet` when there is neither (the design keeps its code path), and
     :class:`DesignTierRefusal` when the store offers any other tier."""
+    plain, sep, designed = subject.rpartition(PROJECT_SCOPE_SEPARATOR)
+    if sep:
+        if '/' not in designed:
+            raise ParameterCustodyError(f"{model_key} [{subject}]: a project-scoped set is read for the asset a design rates, named '<subject>@@<project>/<asset>' (priors.SITE_CALIBRATION_PROJECT_PROMOTION_RULE)")
+        project = site_of(designed)
+        scoped = project_scoped_subject(plain, project)
+        rows = store.candidates(model_key=model_key, tiers={ParameterTier.HOUSE_RULED}, subject=scoped, project_ref=project)
+        for row in rows:
+            admit_for_design(row.parameter_set, model_key=model_key)
+            if row.project_ref != project or project_scope_of(row.parameter_set) != project:
+                raise ParameterCustodyError(f'{model_key} [{scoped}]: a set filed under {row.project_ref!r} scoped to {project_scope_of(row.parameter_set)!r} offered for project {project!r}')
+        chosen = _single([r for r in rows if r.is_current and r.parameter_set.subject == scoped], f'{model_key} [{scoped}] house_ruled')
+        if chosen is None:
+            raise NoParameterSet(f"no house_ruled set of {model_key} [{scoped}]: that project's own ruling promotes one (priors.promote_by_ruling, project_ruling)")
+        rated = str(chosen.parameter_set.settings.get('rated_assets') or '').split(',')
+        if designed not in rated:
+            raise ParameterCustodyError(f'{model_key} [{scoped}] rates {rated} only (its ruling {chosen.parameter_set.settings.get('project_ruling')}); {designed} is not one')
+        return chosen
     rows = store.candidates(model_key=model_key, tiers=DESIGN_TIERS, subject=subject, project_ref=HOUSE_PROJECT_REF)
     for row in rows:
         admit_for_design(row.parameter_set, model_key=model_key)
+        if project_scope_of(row.parameter_set) is not None:
+            raise ParameterCustodyError(f'{model_key} [{row.parameter_set.subject}]: a project-scoped set filed under the house library')
     current = [r for r in rows if r.is_current and r.parameter_set.subject == subject]
     for tier in (ParameterTier.HOUSE_RULED, ParameterTier.HOUSE_DEFAULT):
         chosen = _single([r for r in current if r.parameter_set.tier is tier], f'{model_key} [{subject}] {tier.value}')

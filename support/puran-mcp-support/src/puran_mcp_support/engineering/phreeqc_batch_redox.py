@@ -1,16 +1,31 @@
-"A PHREEQC BATCH step (USE solution + EQUILIBRIUM_PHASES / REACTION; phreeqpython's equalize, add, change_ph,\nchange_temperature) re-equilibrates every redox couple of the solution at one pe, where an initial SOLUTION keeps each\nvalence state it was given. No biology acts in an equilibrium step, so a batch step carries ammonium, nitrate and\nsulfide on redox-uncoupled elements derived from the database's own definitions (`decoupled_redox_definitions`, never\ntyped), renders the phases that hold them on those elements (`decoupled_phase_definitions`), and refuses where any redox\nstate moved beyond what a phase took (`check_batch_redox`).\n\nThe definitions are read from any database that writes its blocks the way phreeqc.dat and minteq.v4.dat do: every\nSOLUTION_SPECIES block (minteq.v4.dat has two, and defines NH4+ and HS- in the second), valence states with or without\nthe sign (phreeqc.dat's N(+5), minteq.v4.dat's N(5)), CRLF or LF."
+"""A PHREEQC BATCH step (USE solution + EQUILIBRIUM_PHASES / REACTION; phreeqpython's equalize, add, change_ph,
+change_temperature) re-equilibrates every redox couple of the solution at one pe, where an initial SOLUTION keeps each
+valence state it was given. No biology acts in an equilibrium step, so a batch step carries ammonium, nitrate and
+sulfide on redox-uncoupled elements derived from the database's own definitions (`decoupled_redox_definitions`, never
+typed), renders the phases that hold them on those elements (`decoupled_phase_definitions`), and refuses where any redox
+state moved beyond what a phase took (`check_batch_redox`).
+
+The definitions are read from any database that writes its blocks the way phreeqc.dat and minteq.v4.dat do: every
+SOLUTION_SPECIES block (minteq.v4.dat has two, and defines NH4+ and HS- in the second), valence states with or without
+the sign (phreeqc.dat's N(+5), minteq.v4.dat's N(5)), CRLF or LF."""
 from __future__ import annotations
 import functools
 import math
 import re
 from puran_mcp_support.engineering.house_standards import soluble_inert_and_batch_redox as _redox_ruling
 REDOX_DECOUPLING_RULING_ID = _redox_ruling.RULING_ID
+HELD_RUN_REFUSED_RULING_ID = 'PUBLIC-RULE-d6cee394f32b'
+HELD_RUN_REFUSED_ACTIVITY_BLOCKS = ('LLNL_AQUEOUS_MODEL_PARAMETERS',)
+HELD_RUN_SIT_ADMITTED_RULING_ID = 'HOUSE-HELD-REDOX-SIT-DAT-ADMITTED-AMENDS-C15-4-20261119'
+HELD_RUN_SIT_ADMITTED_CHECK = 'HELD_RUN_SIT_TERMS_CARRIED'
+HELD_RUN_CARRIED_ACTIVITY_BLOCKS = ('SIT',)
+_UNCARRIED_ACTIVITY_BLOCKS = ('PITZER',)
 DECOUPLED_AMMONIUM, DECOUPLED_AMMONIUM_ION = ('Amm', 'AmmH+')
 DECOUPLED_SULFIDE = 'Sulf'
 DECOUPLED_NITRATE = 'Nit'
 
 def _ammonium_rename(formula: str) -> str:
-    'Public engineering calculation interface.'
+    """Public engineering calculation interface."""
 
     def amm(match):
         h = int(match.group(1) or 1)
@@ -33,6 +48,7 @@ BATCH_REDOX_RELATIVE_TOLERANCE = 0.0001
 BATCH_REDOX_ABSOLUTE_TOLERANCE_MOL = 1e-12
 _RATE_OPTIONS = {'log_k', 'logk', 'delta_h', 'deltah', 'analytic', 'analytical', 'analytical_expression', 'a_e'}
 _TERM = re.compile('^([0-9.]+)?\\s*(\\S+)$')
+_OPERATOR = re.compile('(?:^|(?<=\\s))([+-])(?=\\s)')
 _BLOCK_KEYWORDS = frozenset({'SOLUTION_MASTER_SPECIES', 'SOLUTION_SPECIES', 'PHASES', 'SURFACE_MASTER_SPECIES', 'SURFACE_SPECIES', 'EXCHANGE_MASTER_SPECIES', 'EXCHANGE_SPECIES', 'RATES', 'END', 'PITZER', 'SIT', 'LLNL_AQUEOUS_MODEL_PARAMETERS', 'NAMED_EXPRESSIONS', 'CALCULATE_VALUES', 'ISOTOPES', 'ISOTOPE_RATIOS', 'ISOTOPE_ALPHAS', 'GAS_BINARY_PARAMETERS', 'SOLUTION', 'SOLUTION_SPREAD', 'SELECTED_OUTPUT', 'USER_PUNCH', 'USER_PRINT', 'KNOBS', 'TITLE', 'DATABASE', 'EQUILIBRIUM_PHASES', 'REACTION', 'SURFACE', 'EXCHANGE', 'GAS_PHASE', 'KINETICS', 'SAVE', 'USE', 'PRINT'})
 
 def _selection(states) -> dict[str, tuple]:
@@ -48,14 +64,40 @@ def _selection(states) -> dict[str, tuple]:
 
 def _species_terms(side: str) -> list[tuple[str, str]]:
     """The (coefficient, species) terms of one side of a reaction. Terms are joined by a "+" with whitespace both sides,
-    spaces or tabs (phreeqc.dat writes ``Hfo_sOH	+ H+`` in its SURFACE_SPECIES)."""
-    terms = []
-    for raw in re.split('\\s+\\+\\s+', side.strip()):
-        match = _TERM.match(raw.strip())
-        if match is None:
-            raise ValueError(f'PHREEQC reaction term {raw!r} not read')
-        terms.append((match.group(1) or '', match.group(2)))
+    spaces or tabs (phreeqc.dat writes ``Hfo_sOH	+ H+`` in its SURFACE_SPECIES), or by a "-" that moves the term to the
+    other side: sit.dat writes ``Am+3 - e- = Am+4`` and ``- 2 H+ - 2 e- + 2 HS- = S2-2``, pitzer.dat a phase's
+    ``= - H2O + Mg+2 + H4SiO4``. A subtracted term's coefficient carries the sign (``-``, ``-6``), so a re-written
+    reaction writes it as the database does (`_write_side`)."""
+    text, terms, sign, start = (side.strip(), [], '', 0)
+    for operator in [*_OPERATOR.finditer(text), None]:
+        raw = text[start:operator.start() if operator else len(text)].strip()
+        if raw:
+            match = _TERM.match(raw)
+            if match is None:
+                raise ValueError(f'PHREEQC reaction term {raw!r} not read')
+            terms.append((sign + (match.group(1) or ''), match.group(2)))
+        elif operator is None or terms or sign:
+            raise ValueError(f'PHREEQC reaction side {side.strip()!r} not read: an operator with no term')
+        if operator is not None:
+            sign, start = ('-' if operator.group(1) == '-' else '', operator.end())
     return terms
+
+def _write_side(terms, rename=lambda species: species) -> str:
+    """One side of a reaction from its (coefficient, species) terms (`_species_terms`), each species through ``rename``:
+    a term joined by `` + ``, a subtracted one by `` - `` (``- `` when it leads), the coefficient written against its
+    species as the walk has always written them (``2AmmH+``)."""
+    out = []
+    for coefficient, species in terms:
+        negative = coefficient.startswith('-')
+        text = f'{coefficient.lstrip('-')}{rename(species)}'
+        out.append(('- ' if negative else '') + text if not out else ('- ' if negative else '+ ') + text)
+    return ' '.join(out)
+
+def _coefficient(coefficient: str) -> float:
+    """A term's signed coefficient as a number (`_species_terms`: ``""`` 1, ``"-6"`` -6)."""
+    negative = coefficient.startswith('-')
+    number = float(coefficient.lstrip('-') or 1)
+    return -number if negative else number
 
 def _valence_key(name: str) -> str:
     """``N(+5)`` and ``N(5)`` name one state: phreeqc.dat writes the sign, minteq.v4.dat does not."""
@@ -117,6 +159,9 @@ def _decoupling(database_text: str, states=None) -> dict[str, dict]:
 def _decoupling_cached(database_text: str, states) -> dict[str, dict]:
     if 'SOLUTION_MASTER_SPECIES' not in database_text or 'SOLUTION_SPECIES' not in database_text:
         raise ValueError('the PHREEQC database has no SOLUTION_MASTER_SPECIES / SOLUTION_SPECIES blocks')
+    refused = [keyword for keyword in HELD_RUN_REFUSED_ACTIVITY_BLOCKS if _sections(database_text, keyword)]
+    if refused:
+        raise ValueError(f"a held run on a database with a {refused[0]} block (llnl.dat) refuses: C15-4 of {HELD_RUN_REFUSED_RULING_ID} ('llnl.dat/sit.dat held runs refuse'), which {HELD_RUN_SIT_ADMITTED_RULING_ID} amends for sit.dat only")
     selected = _selection(states)
     rows = _master_rows(database_text)
     entries = _species_entries(database_text, 'SOLUTION_SPECIES')
@@ -126,7 +171,7 @@ def _decoupling_cached(database_text: str, states) -> dict[str, dict]:
         row = rows.get(_valence_key(state))
         if row is None or any((e not in rows or len(rows[e]) < 5 for e in ('N', 'H', 'S'))):
             raise ValueError(f'the PHREEQC database does not define {state} beside the N, H and S element weights')
-        members, identity, others = ({row[1]}, None, [])
+        members, identity, others, dropped = ({row[1]}, None, [], [])
         for index, (reaction, options) in enumerate(entries):
             left, right = reaction.split('=', 1)
             lhs, rhs = (_species_terms(left), _species_terms(right))
@@ -135,16 +180,19 @@ def _decoupling_cached(database_text: str, states) -> dict[str, dict]:
             if defined == row[1] and ('e-' in {name for _c, name in lhs + rhs} or reaction.replace(' ', '') == f'{row[1]}={row[1]}'):
                 identity = [o for o in options if o.split()[0].lstrip('-').lower() not in _RATE_OPTIONS]
                 continue
-            if 'e-' in {name for _c, name in lhs + rhs} or _implicit_redox(options):
+            if 'e-' in {name for _c, name in lhs + rhs}:
                 continue
             if not named and defined not in members:
+                continue
+            if _implicit_redox(options) or (_valence_key(state) == _HELD_SULFIDE and _one_sulfur_polysulfide(lhs, rhs, reaction)):
+                dropped.append(defined)
                 continue
             members.add(defined)
             claimed.setdefault(index, {})[state] = {name for _c, name in lhs + rhs} & members
             others.append(index)
         if identity is None:
             raise ValueError(f"the PHREEQC database gives {state}'s master species {row[1]} no definition")
-        built[state] = {'row': row, 'rows': rows, 'members': members, 'identity': identity, 'others': others, 'element': element, 'gfw_formula': row[3] if gfw_formula is None else gfw_formula, 'rename': rename, 'element_gfw': element_gfw}
+        built[state] = {'row': row, 'rows': rows, 'members': members, 'identity': identity, 'others': others, 'element': element, 'gfw_formula': row[3] if gfw_formula is None else gfw_formula, 'rename': rename, 'element_gfw': element_gfw, 'dropped': tuple(dict.fromkeys(dropped))}
     written: set[int] = set()
     for state, b in built.items():
         texts = []
@@ -161,14 +209,65 @@ def _decoupling_cached(database_text: str, states) -> dict[str, dict]:
                     if species in members_named:
                         renamed = built[taker]['rename'](renamed)
                 return renamed
-            side = lambda terms: ' + '.join((f'{c}{name(n)}' for c, n in terms))
-            texts.append('\n'.join([f'{side(_species_terms(left))} = {side(_species_terms(right))}', *('    ' + o for o in options)]))
+            texts.append('\n'.join([f'{_write_side(_species_terms(left), name)} = {_write_side(_species_terms(right), name)}', *('    ' + o for o in options)]))
         b['others'] = texts
     return built
 _MASS_BALANCE_OPTIONS = frozenset({'-mass_balance', '-mb', 'mass_balance', 'mb'})
 
 def _implicit_redox(options: list[str]) -> bool:
     return any((option.split()[0].lower() in _MASS_BALANCE_OPTIONS for option in options if option.split()))
+HELD_SULFIDE_POLYSULFIDE_RULING_ID = 'HOUSE-HELD-SULFIDE-ONE-SULFUR-POLYSULFIDES-DROPPED-20261118'
+HELD_SULFIDE_POLYSULFIDE_CHECK = 'HELD_SULFIDE_POLYSULFIDES_DROPPED'
+_HELD_SULFIDE = 'S(-2)'
+
+def _species_counts(species: str) -> dict[str, float]:
+    """Atoms of each element in a solution species' name (its charge and an ``(aq)`` stripped): ``Cu(S4)2-3`` -> Cu 1,
+    S 8."""
+    formula = re.sub('\\(aq\\)$', '', re.sub('[+-]\\d*$', '', species))
+    return formula_element_counts(formula)
+
+def _one_sulfur_polysulfide(lhs, rhs, reaction: str) -> bool:
+    """True where a non-redox reaction defines a species holding more sulfur than its other terms supply
+    (minteq.v4.dat's ``HS- = S5-2 + H+``: one S in, five in the formula; ``Cu+ + 2 HS- = Cu(S4)2-3 + 2 H+``: two in,
+    eight): the rest is elemental sulfur at unit activity, a comproportionation in all but its e-. A balanced sulfide
+    complex
+    (``Hg(OH)2 + 2 HS- = HgS2-2 + 2 H2O``, ``2 Sb(OH)3 + 4 HS- + 2 H+ = Sb2S4-2 + 6 H2O``) is kept. Refuses a species
+    name it cannot read (the sulfur balance would be guessed)."""
+    try:
+        supplied = math.fsum((_coefficient(c) * _species_counts(s).get('S', 0.0) for c, s in lhs)) - math.fsum((_coefficient(c) * _species_counts(s).get('S', 0.0) for c, s in rhs[1:]))
+        held = _coefficient(rhs[0][0]) * _species_counts(rhs[0][1]).get('S', 0.0)
+    except ValueError as exc:
+        raise ValueError(f'the sulfur balance of {reaction!r}, which names held sulfide, is not read: {exc} ({HELD_SULFIDE_POLYSULFIDE_RULING_ID})') from exc
+    return held - supplied > 1e-09
+
+def dropped_species(database_text: str, states=None) -> dict[str, tuple[str, ...]]:
+    """Each held state's species that a held run drops, in database order ({} where none): the polysulfides of
+    `HELD_SULFIDE_POLYSULFIDE_RULING_ID` (built from a held state's species by a reaction whose sulfur does not close,
+    or that states its mass balance apart from its formula). ``states``: the held states (None: `DECOUPLED_STATES`)."""
+    return {state: b['dropped'] for state, b in _decoupling(database_text, states).items() if b['dropped']}
+
+def held_redox_checks(database_text: str, states=None) -> list[str]:
+    """The CHECKs a held run on this database carries, each a sentence opening with its code: [] or, where sulfide is
+    held and the database writes one-sulfur polysulfides, `HELD_SULFIDE_POLYSULFIDE_CHECK` naming every species dropped
+    (`HELD_SULFIDE_POLYSULFIDE_RULING_ID`). A caller puts each on its answer beside its other checks."""
+    checks = []
+    for state, species in dropped_species(database_text, states).items():
+        checks.append(f"{HELD_SULFIDE_POLYSULFIDE_CHECK}: {state} is held, so this run drops the database's polysulfide species {', '.join(species)} ({HELD_SULFIDE_POLYSULFIDE_RULING_ID}). Each is written from fewer sulfur atoms than its formula holds (or with a mass balance apart from its formula): elemental sulfur at unit activity, which a held step has none of. The held sulfide is carried as H2S, HS-, S-2 and its balanced complexes only; an initial SOLUTION on the database's own (coupled) species still forms the polysulfides.")
+    carried = held_interaction_terms(database_text, states)
+    if carried:
+        without = [f'{entry['master_species']} ({state})' for state, entry in carried.items() if not entry['master_rows']]
+        checks.append(f'{HELD_RUN_SIT_ADMITTED_CHECK}: this held run is on a database with a SIT block, admitted by {HELD_RUN_SIT_ADMITTED_RULING_ID} (it amends C15-4 of {HELD_RUN_REFUSED_RULING_ID} for sit.dat only): each held species carries the SIT interaction terms the database states for the species it stands for (' + ', '.join((f'{state} {entry['rows']} row{('' if entry['rows'] == 1 else 's')}' for state, entry in carried.items())) + "), so its activity coefficient is the coupled species' own." + (f' The database states no SIT term for {', '.join(without)}: the activity coefficient of each is its Debye-Hueckel term alone, held or coupled.' if without else ''))
+    return checks
+
+def held_interaction_terms(database_text: str, states=None) -> dict[str, dict]:
+    """Each held state -> ``rows``, the number of the database's SIT rows that name one of its species (each carried
+    onto the held names, `_held_interaction_rows`), its ``master_species`` and ``master_rows``, the rows naming that
+    one; {} where the database has no SIT block. sit.dat states no SIT term for HS- (its one sulfide row is NiHS+'s), so
+    a sulfide's activity coefficient there is the Debye-Hueckel term alone, held or coupled."""
+    if not any((_sections(database_text, keyword) for keyword in HELD_RUN_CARRIED_ACTIVITY_BLOCKS)):
+        return {}
+    rows = [set(tokens) for _option, tokens in _interaction_rows(database_text, HELD_RUN_CARRIED_ACTIVITY_BLOCKS)]
+    return {state: {'rows': sum((1 for tokens in rows if tokens & built['members'])), 'master_species': built['row'][1], 'master_rows': sum((1 for tokens in rows if built['row'][1] in tokens))} for state, built in _decoupling(database_text, states).items()}
 
 def decoupled_species_names(database_text: str, states=None) -> dict[str, str]:
     """Every species of a held state (`decoupled_members`) -> its name on the decoupled elements, as
@@ -212,24 +311,71 @@ def decoupled_redox_definitions(database_text: str, states=None) -> str:
     species, every option and constant copied as the database writes it. The master species' activity, diffusion and
     volume options (on its identity, or on its redox definition from another state) become the identity's. A species
     built from a member, anywhere in a non-redox reaction, is a member. A redox reaction is never copied: it is the
-    coupling being cut. Refuses, never guesses, where a state is missing or gives its master species no definition.
-    ``states``: the held states (None: `DECOUPLED_STATES`, the walk's)."""
+    coupling being cut, nor is a polysulfide written from fewer sulfur atoms than it holds (`dropped_species`, named
+    by `held_redox_checks`; `HELD_SULFIDE_POLYSULFIDE_RULING_ID`). On a database with a SIT block the input ends with a
+    SIT block of its own: every SIT row that names a held species, on its held name (`_held_interaction_rows`,
+    `HELD_RUN_SIT_ADMITTED_RULING_ID`), so a caller follows the definitions with a keyword or END, as every caller
+    does. Refuses, never guesses, where a state is missing or gives its master species no definition, and refuses
+    llnl.dat by its ruling (`HELD_RUN_REFUSED_ACTIVITY_BLOCKS`). ``states``: the held states (None: `DECOUPLED_STATES`,
+    the walk's)."""
     masters, species = (['SOLUTION_MASTER_SPECIES'], ['SOLUTION_SPECIES'])
     for built in _decoupling(database_text, states).values():
         row, rename = (built['row'], built['rename'])
         decoupled_master = rename(row[1])
         masters.append(f'{built['element']}    {decoupled_master}    {row[2]}    {built['gfw_formula']}    {built['element_gfw'](built['rows']):.6f}')
         species += [f'{decoupled_master} = {decoupled_master}', *('    ' + o for o in built['identity']), *built['others']]
-    return '\n'.join(masters + species)
+    interaction = _held_interaction_rows(database_text, None if states is None else tuple(states))
+    return '\n'.join(masters + species + ([interaction] if interaction else []))
+
+def _interaction_rows(database_text: str, keywords) -> list[tuple[str | None, list[str]]]:
+    """(the option line it stands under, its tokens) of every data row of every ``keywords`` block, in database order.
+    An option line opens with ``-`` (sit.dat's ``-epsilon``); a row is two species and its parameters."""
+    rows: list[tuple[str | None, list[str]]] = []
+    for keyword in keywords:
+        for section in _sections(database_text, keyword):
+            option = None
+            for line in section:
+                if line.lstrip().startswith('-'):
+                    option = line.strip()
+                else:
+                    rows.append((option, line.split()))
+    return rows
+
+@functools.lru_cache(maxsize=32)
+def _held_interaction_rows(database_text: str, states=None) -> str:
+    """A SIT block of the database's SIT rows that name a held state's species, each such species re-written to its
+    held name (`decoupled_species_names`) and every other token copied, each row under the option line the database
+    wrote it under (sit.dat's ``-epsilon``); "" where no row names one (a database with no SIT block). A row naming two
+    held species (``NH4+  NO3-``) is written once, on both held names; the database's own row stays and binds nothing
+    (its species are not in the batch). Refuses a row under no option line (PHREEQC itself reads none), and a PITZER
+    block that names a held species: its terms are not carried. `HELD_RUN_SIT_ADMITTED_RULING_ID`. ``states``: None or a
+    tuple (cached per database text, as `_decoupling` is)."""
+    names = decoupled_species_names(database_text, states)
+    for _option, tokens in _interaction_rows(database_text, _UNCARRIED_ACTIVITY_BLOCKS):
+        if set(tokens) & set(names):
+            raise ValueError(f"the database's {_UNCARRIED_ACTIVITY_BLOCKS[0]} block names a held species ({' '.join(tokens)!r}): its interaction terms are not carried onto the held elements ({REDOX_DECOUPLING_RULING_ID})")
+    block: list[str] = []
+    written = None
+    for option, tokens in _interaction_rows(database_text, HELD_RUN_CARRIED_ACTIVITY_BLOCKS):
+        if not set(tokens) & set(names):
+            continue
+        if option is None:
+            raise ValueError(f"the database's SIT row {' '.join(tokens)!r} names a held species under no option line (-epsilon): it cannot be carried onto the held elements ({HELD_RUN_SIT_ADMITTED_RULING_ID})")
+        if option != written:
+            block.append(option)
+            written = option
+        block.append('    ' + '    '.join((names.get(token, token) for token in tokens)))
+    return '\n'.join(['SIT', *block]) if block else ''
 
 def _phase_entries(text: str) -> dict[str, tuple[str, list[str]]]:
     """name -> (reaction, option lines) of every phase of every PHASES block of ``text``; a later definition wins, as
-    it does in PHREEQC."""
+    it does in PHREEQC. The line after a phase's name that carries ``=`` is its reaction, indented or not (sit.dat
+    writes ``FeS = Fe+2 - H+ + HS-`` at column 0 under ``Mackinawite``, which had been read as a phase named FeS)."""
     phases: dict[str, tuple[str, list[str]]] = {}
     for section in _sections(text, 'PHASES'):
         name: str | None = None
         for line in section:
-            if not line[0].isspace():
+            if not line[0].isspace() and (not (name is not None and (not phases[name][0]) and ('=' in line))):
                 name = line.split()[0]
                 phases[name] = ('', [])
             elif name is not None:
@@ -269,16 +415,13 @@ def decoupled_phase_definitions(database_text: str, texts: list[str], phase_name
         for state in hits:
             formula = built[state]['rename'](formula)
 
-        def side(terms):
-            out = []
-            for coefficient, species in terms:
-                for state in hits:
-                    if species in built[state]['members']:
-                        species = built[state]['rename'](species)
-                out.append(f'{coefficient}{species}')
-            return ' + '.join(out)
-        lhs_text = ' + '.join([f'{lhs[0][0]}{formula}', side(lhs[1:])]) if len(lhs) > 1 else f'{lhs[0][0]}{formula}'
-        block += [name, f'    {lhs_text} = {side(rhs)}', *('    ' + o for o in options)]
+        def member(species, hits=hits):
+            for state in hits:
+                if species in built[state]['members']:
+                    species = built[state]['rename'](species)
+            return species
+        lhs_text = _write_side([(lhs[0][0], formula), *((c, member(s)) for c, s in lhs[1:])])
+        block += [name, f'    {lhs_text} = {_write_side(rhs, member)}', *('    ' + o for o in options)]
         formulas[name] = formula
     return ('\n'.join(block) if formulas else '', formulas)
 
@@ -334,7 +477,7 @@ def reactions_naming_decoupled_members(database_text: str, texts: list[str] | No
     found = []
     for keyword, text in ((k, x) for k in keywords for x in (texts if texts is not None else [database_text])):
         for reaction, _options in _species_entries(text, keyword):
-            if '=' in reaction and {s for _c, s in _species_terms(reaction.replace('=', ' + '))} & members:
+            if '=' in reaction and {s for side in reaction.split('=', 1) for _c, s in _species_terms(side)} & members:
                 found.append(reaction)
     return found
 
@@ -366,8 +509,7 @@ def decoupled_surface_definitions(database_text: str, texts: list[str], states=N
                     if species == defined or species in built[state]['members']:
                         renamed = built[state]['rename'](renamed)
                 return renamed
-            side = lambda terms: ' + '.join((f'{c}{name(n)}' for c, n in terms))
-            found[defined] = '\n'.join([f'{side(lhs)} = {side(rhs)}', *('    ' + o for o in options)])
+            found[defined] = '\n'.join([f'{_write_side(lhs, name)} = {_write_side(rhs, name)}', *('    ' + o for o in options)])
     return '\n'.join(['SURFACE_SPECIES', *found.values()]) if found else ''
 _FORMULA_TOKEN = re.compile('([A-Z][a-z]*)(\\d*\\.?\\d*)|(\\()|(\\))(\\d*\\.?\\d*)')
 
@@ -505,4 +647,4 @@ def check_water_redox(before: dict, after: dict, *, step: str, held_mol: float, 
     moved = {state: f'{float(before.get(state, 0.0)):.6g} -> {float(after.get(state, 0.0)):.6g} mol' for state in WATER_REDOX_STATES if abs(float(after.get(state, 0.0)) - float(before.get(state, 0.0))) > tolerance}
     if moved:
         raise ValueError(f"{step}: the held PHREEQC batch step moved dissolved O2/H2 {moved} from the feed's, beyond {tolerance:.3g} mol ({WATER_REDOX_RULING_ID}, C15-2: with the N and S couples held, the electrons a reagent handed the water, or took from it, ended in H2 or O2; no gas phase or Fix_pe sets them here)")
-__all__ = ['BATCH_REDOX_ABSOLUTE_TOLERANCE_MOL', 'BATCH_REDOX_ELEMENTS', 'BATCH_REDOX_RELATIVE_TOLERANCE', 'WATER_REDOX_NOISE_MOL_PER_KGW', 'WATER_REDOX_RULING_ID', 'WATER_REDOX_STATES', 'WATER_REDOX_STRICT_RULING_ID', 'check_water_redox', 'water_redox_tolerance_mol', 'BATCH_REDOX_STATES', 'DECOUPLABLE_STATES', 'DECOUPLED_AMMONIUM', 'DECOUPLED_AMMONIUM_ION', 'DECOUPLED_ANALYSIS_KEYS', 'DECOUPLED_FERROUS', 'DECOUPLED_NITRATE', 'DECOUPLED_NITRITE', 'DECOUPLED_STATES', 'DECOUPLED_SULFATE', 'DECOUPLED_SULFIDE', 'OPTIONAL_DECOUPLED_STATES', 'REDOX_DECOUPLING_RULING_ID', 'batch_redox_elements', 'batch_redox_moles', 'batch_redox_states', 'check_batch_redox', 'decoupled_analysis_keys', 'decoupled_master_species', 'decoupled_members', 'decoupled_phase_definitions', 'decoupled_redox_definitions', 'decoupled_species_names', 'decoupled_surface_definitions', 'defined_valence_states', 'formula_element_counts', 'held_reagent_formula', 'phase_formulas', 'phases_naming_held_states', 'reactions_naming_decoupled_members']
+__all__ = ['BATCH_REDOX_ABSOLUTE_TOLERANCE_MOL', 'BATCH_REDOX_ELEMENTS', 'BATCH_REDOX_RELATIVE_TOLERANCE', 'WATER_REDOX_NOISE_MOL_PER_KGW', 'WATER_REDOX_RULING_ID', 'WATER_REDOX_STATES', 'WATER_REDOX_STRICT_RULING_ID', 'check_water_redox', 'water_redox_tolerance_mol', 'BATCH_REDOX_STATES', 'DECOUPLABLE_STATES', 'DECOUPLED_AMMONIUM', 'DECOUPLED_AMMONIUM_ION', 'HELD_RUN_CARRIED_ACTIVITY_BLOCKS', 'HELD_RUN_REFUSED_ACTIVITY_BLOCKS', 'HELD_RUN_REFUSED_RULING_ID', 'HELD_RUN_SIT_ADMITTED_CHECK', 'HELD_RUN_SIT_ADMITTED_RULING_ID', 'held_interaction_terms', 'HELD_SULFIDE_POLYSULFIDE_CHECK', 'HELD_SULFIDE_POLYSULFIDE_RULING_ID', 'ONE_SULFUR_POLYSULFIDE_DATABASES', 'dropped_species', 'held_redox_checks', 'DECOUPLED_ANALYSIS_KEYS', 'DECOUPLED_FERROUS', 'DECOUPLED_NITRATE', 'DECOUPLED_NITRITE', 'DECOUPLED_STATES', 'DECOUPLED_SULFATE', 'DECOUPLED_SULFIDE', 'OPTIONAL_DECOUPLED_STATES', 'REDOX_DECOUPLING_RULING_ID', 'batch_redox_elements', 'batch_redox_moles', 'batch_redox_states', 'check_batch_redox', 'decoupled_analysis_keys', 'decoupled_master_species', 'decoupled_members', 'decoupled_phase_definitions', 'decoupled_redox_definitions', 'decoupled_species_names', 'decoupled_surface_definitions', 'defined_valence_states', 'formula_element_counts', 'held_reagent_formula', 'phase_formulas', 'phases_naming_held_states', 'reactions_naming_decoupled_members']
