@@ -60,7 +60,7 @@ See [known issue details](KNOWN-ISSUES.md), [test results](TEST-RESULTS.md), [co
 
 See LICENSE, NOTICE and THIRD-PARTY-NOTICES for the wrapper and retained upstream material. External dependencies retain their own licenses.
 
-Built by [Puran Water](https://puranwater.com).
+Built on [fluids](https://github.com/CalebBell/fluids) and [thermo](https://github.com/CalebBell/thermo) by Caleb Bell, [CoolProp](https://github.com/CoolProp/CoolProp), and routines from [pydraulics](https://github.com/JuanGuerrero09/pydraulics) by Juan Guerrero. Adapted as an MCP server by [Puran Water](https://puranwater.com).
 
 Historical source-suite snapshot: 249 passed. These counts predate the cleaned standalone export; they are not its qualification result. Later repairs covered selected subsets only. See [historical quality scope](HISTORICAL-QUALITY.md).
 
