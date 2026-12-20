@@ -39,6 +39,15 @@ if pump_speed_curve is not None:
     mcp.tool()(pump_speed_curve)
 else:
     logger.warning('PUMP_SPEED_CURVE_UNAVAILABLE: install a support build with pump_speed_curve')
+try:
+    from puran_mcp_support.engineering.unit_checks import register
+    from puran_mcp_support.engineering.unit_checks.gas import CHECKS
+except ModuleNotFoundError as exc:
+    if 'unit_checks' not in (exc.name or ''):
+        raise
+    CHECKS = ()
+else:
+    register(mcp, CHECKS)
 from fluids_mcp.utils.import_helpers import FLUIDPROP_AVAILABLE, COOLPROP_AVAILABLE
 
 def main():
