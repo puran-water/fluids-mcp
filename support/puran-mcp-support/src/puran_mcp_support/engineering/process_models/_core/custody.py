@@ -141,9 +141,9 @@ def design_parameter_set(store: ParameterStore, *, model_key: str, subject: str)
     :class:`DesignTierRefusal` when the store offers any other tier."""
     plain, sep, designed = subject.rpartition(PROJECT_SCOPE_SEPARATOR)
     if sep:
-        if '/' not in designed:
+        project, _, asset = designed.partition('/')
+        if not (project and asset):
             raise ParameterCustodyError(f"{model_key} [{subject}]: a project-scoped set is read for the asset a design rates, named '<subject>@@<project>/<asset>' (priors.SITE_CALIBRATION_PROJECT_PROMOTION_RULE)")
-        project = site_of(designed)
         scoped = project_scoped_subject(plain, project)
         rows = store.candidates(model_key=model_key, tiers={ParameterTier.HOUSE_RULED}, subject=scoped, project_ref=project)
         for row in rows:

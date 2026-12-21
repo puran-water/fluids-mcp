@@ -1,6 +1,7 @@
 from __future__ import annotations
 import logging
 from typing import Any, Dict, Optional
+from puran_mcp_support.engineering.process_balance.charge_speciation import DEFAULT_PH_BASIS, weak_acid_charge
 logger = logging.getLogger(__name__)
 MW_Na = 22.99
 MW_K = 39.098
@@ -18,7 +19,8 @@ def masm2d_to_mcas(state: Dict[str, float], *, charge_balance: bool=True, pH: Op
     Args:
         state: mASM2d state variables in mg/L (keys: S_Na, S_K, …).
         charge_balance: If True, adjust Na+ or Cl- so that
-            sum(cation equivalents) == sum(anion equivalents).
+            sum(cation equivalents) == sum(anion equivalents), the weak
+            acids/bases speciated at ``pH`` (7 where None) and ``temperature_c``.
         pH: Optional pH to include in the output dict.
         temperature_c: Temperature (°C) to include in the output dict.
 
@@ -42,20 +44,24 @@ def masm2d_to_mcas(state: Dict[str, float], *, charge_balance: bool=True, pH: Op
     mcas['SiO2_mg_l'] = 0.0
     mcas['Fe_mg_l'] = 0.0
     mcas['Al_mg_l'] = 0.0
-    if charge_balance:
-        _enforce_charge_balance(mcas)
     if pH is not None:
         mcas['pH'] = pH
     mcas['temp'] = temperature_c
+    if charge_balance:
+        _enforce_charge_balance(mcas)
     return mcas
 
 def _enforce_charge_balance(mcas: Dict[str, float]) -> None:
     """Add Na+ or Cl- so cation meq/L == anion meq/L.
 
-    Mutates *mcas* in place.
+    Carbonate (HCO3_mg_l is total inorganic carbon on the HCO3 basis), ammonium
+    and phosphate carry their speciated charge at ``mcas["pH"]`` (7 where absent)
+    and ``mcas["temp"]`` (25 C where absent).  Mutates *mcas* in place.
     """
-    cations_meq = mcas['Na_mg_l'] / MW_Na + mcas['K_mg_l'] / MW_K + mcas['Ca_mg_l'] / MW_Ca * 2 + mcas['Mg_mg_l'] / MW_Mg * 2 + mcas['NH4_N_mg_l'] / MW_N
-    anions_meq = mcas['Cl_mg_l'] / MW_Cl + mcas['NO3_N_mg_l'] / MW_N + mcas['NO2_N_mg_l'] / MW_N + mcas['HCO3_mg_l'] / MW_HCO3 + mcas['PO4_P_mg_l'] / MW_P * 2 + mcas['SO4_mg_l'] / 96.062 * 2
+    ph, temp = (mcas.get('pH'), mcas.get('temp'))
+    weak = weak_acid_charge(ph=DEFAULT_PH_BASIS if ph is None else ph, temperature_c=25.0 if temp is None else temp, inorganic_carbon_mol_l=mcas['HCO3_mg_l'] / MW_HCO3 / 1000.0, ammonia_mol_l=mcas['NH4_N_mg_l'] / MW_N / 1000.0, phosphate_mol_l=mcas['PO4_P_mg_l'] / MW_P / 1000.0)
+    cations_meq = mcas['Na_mg_l'] / MW_Na + mcas['K_mg_l'] / MW_K + mcas['Ca_mg_l'] / MW_Ca * 2 + mcas['Mg_mg_l'] / MW_Mg * 2 + weak['ammonium'] * 1000.0
+    anions_meq = mcas['Cl_mg_l'] / MW_Cl + mcas['NO3_N_mg_l'] / MW_N + mcas['NO2_N_mg_l'] / MW_N + (weak['carbonate'] + weak['phosphate']) * 1000.0 + mcas['SO4_mg_l'] / 96.062 * 2
     deficit_meq = cations_meq - anions_meq
     if deficit_meq > 1e-09:
         mcas['Cl_mg_l'] += deficit_meq * MW_Cl

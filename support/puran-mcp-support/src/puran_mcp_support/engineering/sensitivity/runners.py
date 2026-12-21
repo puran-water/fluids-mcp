@@ -154,7 +154,7 @@ def run_sobol(problem: GSAProblem, evaluate: EvaluateFn, *, N: int, seed: int, c
         with warnings.catch_warnings(), np.errstate(all='ignore'):
             warnings.simplefilter('ignore')
             try:
-                si = _sobol_analyze(salib, ycol, calc_second_order=calc_second_order, num_resamples=num_resamples, conf_level=conf_level, seed=seed)
+                si = None if has_failure else _sobol_analyze(salib, ycol, calc_second_order=calc_second_order, num_resamples=num_resamples, conf_level=conf_level, seed=seed)
             except Exception:
                 si = None
         if si is None:
