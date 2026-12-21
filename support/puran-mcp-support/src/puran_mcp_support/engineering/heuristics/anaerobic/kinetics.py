@@ -20,16 +20,19 @@ def madm1_design_parameter_set(store: Any=None):
     from puran_mcp_support.engineering.process_models._core.custody import design_parameter_set
     return design_parameter_set(store if store is not None else _code_register_store(), model_key=DIGESTER_MODEL_KEY, subject=MADM1_KINETICS_SUBJECT)
 
+def _design_values(stored) -> tuple[dict[str, float], dict[str, Any]]:
+    ps = stored.parameter_set
+    return ({k: float(v.value) for k, v in ps.values.items()}, {'model_key': ps.model_key, 'subject': ps.subject, 'tier': ps.tier.value, 'set_hash': ps.set_hash(), 'kernel_id': ps.settings.get('kernel_id'), 'kernel_sha256': ps.settings.get('kernel_sha256')})
+
 @lru_cache(maxsize=1)
-def _default_values() -> tuple[tuple[str, float], ...]:
-    stored = madm1_design_parameter_set()
-    return tuple(sorted(((k, float(v.value)) for k, v in stored.parameter_set.values.items())))
+def _default_design() -> tuple[dict[str, float], dict[str, Any]]:
+    """The code-resident design set, built once a process: it is code, and building it hashes the whole kernel twice (a
+    saturated drain asks for methane's Henry constant at every residual of every node call)."""
+    values, identity = _design_values(madm1_design_parameter_set())
+    return (dict(sorted(values.items())), identity)
 
 def madm1_design_parameters(store: Any=None) -> dict[str, Any]:
     """{name: value} of the design set (the kernel's names), plus ``_identity``: the set's model key, subject, tier,
-    set hash and kernel id, for the record every consumer stamps beside its answer."""
-    stored = madm1_design_parameter_set(store)
-    ps = stored.parameter_set
-    values = {k: float(v.value) for k, v in ps.values.items()} if store is not None else dict(_default_values())
-    values['_identity'] = {'model_key': ps.model_key, 'subject': ps.subject, 'tier': ps.tier.value, 'set_hash': ps.set_hash(), 'kernel_id': ps.settings.get('kernel_id'), 'kernel_sha256': ps.settings.get('kernel_sha256')}
-    return values
+    set hash and kernel id, for the record every consumer stamps beside its answer. The caller's own copy."""
+    values, identity = _default_design() if store is None else _design_values(madm1_design_parameter_set(store))
+    return {**values, '_identity': dict(identity)}
