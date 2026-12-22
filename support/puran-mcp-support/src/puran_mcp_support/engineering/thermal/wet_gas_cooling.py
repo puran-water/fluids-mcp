@@ -56,10 +56,10 @@ def saturated_water_mole_frac(T_C: float, P_bara: float) -> float:
     """Water mole fraction at saturation for (T, P), capped below unity."""
     return min(0.99, water_sat_pressure_Pa(T_C) / (P_bara * 100000.0))
 
-def _dewpoint_at(partial_pressure_Pa: float, *, record_step=unrecorded_step) -> float:
-    """Invert the saturation curve: temperature [C] at which water condenses."""
+def saturation_bracket(partial_pressure_Pa: float) -> tuple[float, float]:
+    """The converged temperature bracket [C] in which water condenses at this partial pressure; NaN below -60 C."""
     if partial_pressure_Pa <= water_sat_pressure_Pa(-60.0):
-        return float('nan')
+        return (float('nan'), float('nan'))
     lo, hi = (-60.0, 370.0)
     for _ in range(200):
         mid = 0.5 * (lo + hi)
@@ -69,6 +69,13 @@ def _dewpoint_at(partial_pressure_Pa: float, *, record_step=unrecorded_step) -> 
             hi = mid
         if hi - lo < 1e-09:
             break
+    return (lo, hi)
+
+def _dewpoint_at(partial_pressure_Pa: float, *, record_step=unrecorded_step) -> float:
+    """Invert the saturation curve: temperature [C] at which water condenses."""
+    lo, hi = saturation_bracket(partial_pressure_Pa)
+    if math.isnan(lo):
+        return lo
     return record_step('ec_dew_point', lambda: 0.5 * (lo + hi), unit='degC', symbol='T_d', branch='saturation_curve', title='Water dew point on the cold pass', intent='Take the converged saturation temperature at this water vapour partial pressure.', appendix=True, declarations={'lo': dict(symbol='T_dl', unit='degC', provenance='CODE', source='Lower saturation bracket'), 'hi': dict(symbol='T_du', unit='degC', provenance='CODE', source='Upper saturation bracket')})
 
 def water_mole_frac_from_adp(adp_C: float) -> float:
